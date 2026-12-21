@@ -103,18 +103,37 @@ const serviceRoleKey = clean(process.env.SUPABASE_SERVICE_ROLE_KEY);
  * cap, which is how a 503 from Supabase hung past the function limit).
  */
 export function createTimeoutFetch(baseFetch, timeoutMs = FETCH_TIMEOUT_MS) {
-  return (input, init = {}) => {
+  return async (input, init = {}) => {
     const callerSignal =
       init?.signal ??
       (typeof Request !== "undefined" && input instanceof Request
         ? input.signal
         : undefined);
-    const timeoutSignal = AbortSignal.timeout(timeoutMs);
+    // Manual timer rather than AbortSignal.timeout: its timer is
+    // unref'd, so a request with nothing else pending can be dropped
+    // before the abort ever fires.
+    const controller = new AbortController();
+    const timer = setTimeout(
+      () =>
+        controller.abort(
+          Object.assign(
+            Error(`Supabase request timed out after ${timeoutMs}ms`),
+            {
+              name: "TimeoutError",
+            },
+          ),
+        ),
+      timeoutMs,
+    );
     const signal = callerSignal
-      ? AbortSignal.any([callerSignal, timeoutSignal])
-      : timeoutSignal;
+      ? AbortSignal.any([callerSignal, controller.signal])
+      : controller.signal;
     const impl = baseFetch || globalThis.fetch;
-    return impl(input, { ...init, signal });
+    try {
+      return await impl(input, { ...init, signal });
+    } finally {
+      clearTimeout(timer);
+    }
   };
 }
 
