@@ -6,6 +6,7 @@ let state = {
   mode: "login",
   loginDesign: "cdacc",
   includeArchived: false,
+  q: "",
   refreshedAt: null,
 };
 async function api0(url, opts = {}) {
@@ -345,7 +346,7 @@ function render() {
     pays = d.payments || [],
     papers = d.papers || [];
   $("#app").innerHTML =
-    `<div class="shell"><aside class="side" id="side"><div class="brand"><span class="brand-icon">🎓</span><div><strong>Comreds Papers Portal</strong><small>${admin ? "Admin Panel" : "Learn · Prepare · Succeed"}</small></div></div><nav class="nav">${nav.map((n) => `<button class="${state.tab === n ? "active" : ""}" data-tab="${n}">${{ Dashboard: "⌂", "Manage Papers": "▤", "Manage Members": "♙", "Requests & Orders": "▣", "Results Requests": "▧", "Refer Requests": "↻", "Refer Registration": "↻", "Request Results": "▤", "Check Results": "✓", Transactions: "▧", "Payment Reports": "▥", "Emergency Papers": "⚠", "System Settings": "⚙", "Request Papers": "▤", "My Papers": "▣", Payments: "▣", "Transaction History": "▤", "My Profile": "♙" }[n] || "•"} &nbsp; ${n}</button>`).join("")}</nav><div class="side-foot">“Small steps everyday lead to big results.”<br><br><button class="link" id="logout" style="color:white">↪ Log out</button></div></aside><main class="main"><header class="top"><button class="mobile-menu" id="menu">☰</button><input class="search" id="search" placeholder="⌕  Search for papers (e.g. Mathematics, Automotive...)"/><div class="top-tools"><button class="icon-btn" title="Notifications">♢<span class="notification-count">${(d.notifications || []).filter((n) => !n.read_at).length || ""}</span></button><button class="icon" id="refreshDashboard" type="button">Refresh</button></div><div class="user">${avatarMarkup(u, "header-avatar")}<div><b>${esc(u.name)}</b><br><small class="muted">${admin ? "Administrator" : "Student"}</small></div></div></header><section class="content" id="content"><div class="refresh-bar"><small class="muted" id="refreshFeedback">Last refreshed: ${state.refreshedAt ? esc(state.refreshedAt.toLocaleString()) : "not yet"}</small><label class="chk archived-toggle"><input type="checkbox" id="includeArchived" ${state.includeArchived ? "checked" : ""}> Include archived records</label></div>${pageContent(d, admin)}</section></main></div>`;
+    `<div class="shell"><aside class="side" id="side"><div class="brand"><span class="brand-icon">🎓</span><div><strong>Comreds Papers Portal</strong><small>${admin ? "Admin Panel" : "Learn · Prepare · Succeed"}</small></div></div><nav class="nav">${nav.map((n) => `<button class="${state.tab === n ? "active" : ""}" data-tab="${n}">${{ Dashboard: "⌂", "Manage Papers": "▤", "Manage Members": "♙", "Requests & Orders": "▣", "Results Requests": "▧", "Refer Requests": "↻", "Refer Registration": "↻", "Request Results": "▤", "Check Results": "✓", Transactions: "▧", "Payment Reports": "▥", "Emergency Papers": "⚠", "System Settings": "⚙", "Request Papers": "▤", "My Papers": "▣", Payments: "▣", "Transaction History": "▤", "My Profile": "♙" }[n] || "•"} &nbsp; ${n}</button>`).join("")}</nav><div class="side-foot">“Small steps everyday lead to big results.”<br><br><button class="link" id="logout" style="color:white">↪ Log out</button></div></aside><main class="main"><header class="top"><button class="mobile-menu" id="menu" aria-label="Open navigation" aria-expanded="false">☰</button><input class="search" id="search" type="search" aria-label="Search papers" value="${esc(state.q)}" placeholder="⌕  Search papers (subject, level, year…)"/><div class="top-tools"><button class="icon-btn" id="notificationsBtn" title="Notifications" aria-label="Notifications">♢<span class="notification-count">${(d.notifications || []).filter((n) => !n.read_at).length || ""}</span></button><button class="icon" id="refreshDashboard" type="button">Refresh</button></div><div class="user">${avatarMarkup(u, "header-avatar")}<div><b>${esc(u.name)}</b><br><small class="muted">${admin ? "Administrator" : "Student"}</small></div></div></header><section class="content" id="content"><div class="refresh-bar"><small class="muted" id="refreshFeedback">Last refreshed: ${state.refreshedAt ? esc(state.refreshedAt.toLocaleString()) : "not yet"}</small><label class="chk archived-toggle"><input type="checkbox" id="includeArchived" ${state.includeArchived ? "checked" : ""}> Include archived records</label></div>${pageContent(d, admin)}</section></main></div>`;
   document.querySelectorAll("[data-tab]").forEach(
     (b) =>
       (b.onclick = () => {
@@ -359,7 +360,43 @@ function render() {
     state.data = null;
     authView();
   };
-  $("#menu").onclick = () => $("#side").classList.toggle("open");
+  $("#menu").onclick = () => {
+    const open = $("#side").classList.toggle("open");
+    $("#menu").setAttribute("aria-expanded", String(open));
+  };
+  $("#notificationsBtn")?.addEventListener("click", () => {
+    document.querySelector(".notifications-panel")?.remove();
+    const items = d.notifications || [],
+      panel = document.createElement("div");
+    panel.className = "notifications-panel";
+    panel.setAttribute("role", "dialog");
+    panel.setAttribute("aria-label", "Notifications");
+    panel.innerHTML = `<div class="panel-head"><h2>Notifications</h2><button class="icon" id="closeNotifications" type="button">Close</button></div>${
+      items
+        .slice(0, 20)
+        .map(
+          (n) =>
+            `<button class="notification-item ${n.read_at ? "" : "unread"}" data-notification="${esc(n.id)}" type="button"><b>${esc(n.title)}</b><span>${esc(n.body || "")}</span><small>${esc(formatNairobi(n.created_at))}</small></button>`,
+        )
+        .join("") || '<p class="muted">No notifications yet.</p>'
+    }`;
+    document.body.appendChild(panel);
+    panel.querySelector("#closeNotifications").onclick = () => panel.remove();
+    panel.querySelectorAll("[data-notification]").forEach(
+      (item) =>
+        (item.onclick = async () => {
+          try {
+            await api("/api/notifications/read", {
+              method: "POST",
+              body: JSON.stringify({ id: item.dataset.notification }),
+            });
+            item.classList.remove("unread");
+          } catch (error) {
+            toast(error.message);
+          }
+        }),
+    );
+  });
   $("#refreshDashboard")?.addEventListener("click", async () => {
     try {
       await load();
@@ -373,12 +410,31 @@ function render() {
     await load();
   });
   $("#search").oninput = (e) => {
-    const v = e.target.value.toLowerCase();
+    state.q = e.target.value;
+    const v = state.q.trim().toLowerCase(),
+      cards = document.querySelectorAll(".paper");
+    if (!cards.length) return;
+    let visible = 0;
+    cards.forEach((x) => {
+      const show = !v || x.textContent.toLowerCase().includes(v);
+      x.classList.toggle("hidden", !show);
+      if (show) visible++;
+    });
+    const count = document.querySelector("#paperCount");
+    if (count)
+      count.textContent = `${visible} paper${visible === 1 ? "" : "s"} shown`;
     document
-      .querySelectorAll(".paper")
-      .forEach((x) =>
-        x.classList.toggle("hidden", !x.textContent.toLowerCase().includes(v)),
-      );
+      .querySelector("#noPapersMatch")
+      ?.classList.toggle("hidden", visible > 0);
+  };
+  $("#search").onkeydown = (e) => {
+    if (e.key !== "Enter") return;
+    state.q = e.target.value;
+    if (!document.querySelector(".paper-grid")) {
+      state.tab = admin ? "Manage Papers" : "Request Papers";
+      render();
+      $("#search")?.focus();
+    }
   };
   wire(admin);
 }
@@ -422,10 +478,11 @@ function pageContent(d, admin) {
       '<div class="panel muted">No refer-registration requests have been submitted.</div>'
     }`;
   if (title === "Manage Papers" || title === "Request Papers")
-    return `<div class="welcome"><div><h1>${admin ? "Manage Papers" : "Request Revision Papers"}</h1><p class="muted">${admin ? "Upload, organize and publish learning materials." : "Browse available materials or submit a paper request."}</p></div></div>${!admin && title === "Request Papers" ? `<div class="panel request-panel"><h2>Can’t find your paper?</h2><p class="muted">Submit a request and we’ll notify you when matching material is published.</p><form id="requestForm" class="form-grid"><div class="field"><label>Paper title</label><input name="title" required placeholder="e.g. KCSE Mathematics 2023"></div><div class="field"><label>Subject</label><input name="subject" required placeholder="Mathematics"></div><div class="field"><label>Level / year</label><input name="level" placeholder="Form 4 / 2023"></div><div class="full"><button class="btn">Submit paper request</button></div></form></div>` : ""}${admin ? `<div class="panel"><h2>Upload a new paper</h2><form id="uploadForm" class="form-grid"><div class="field"><label>Paper title</label><input name="title" required></div><div class="field"><label>Subject</label><input name="subject" required placeholder="Mathematics, English..."></div><div class="field"><label>Paper type</label><select name="type"><option>Revision Paper</option><option>Past Paper</option><option>Marking Scheme</option><option>Notes</option></select></div><div class="field"><label>Price (KES)</label><input name="price" type="number" min="0" value="${d.settings.paperPrice}" required></div><div class="field"><label>Document (PDF, Word, Excel, PowerPoint, CSV, TXT, ODT/ODS/ODP, RTF)</label><input name="file" type="file" accept=".pdf,.doc,.docx,.xls,.xlsx,.ppt,.pptx,.csv,.txt,.rtf,.odt,.ods,.odp" required></div><div class="field"><label>Description</label><input name="description"></div><div class="full"><button class="btn">Upload paper</button></div></form></div>` : ""}<div class="panel"><h2>Available papers</h2>${filterBar(papers)}<div class="paper-grid">${
+    return `<div class="welcome"><div><h1>${admin ? "Manage Papers" : "Request Revision Papers"}</h1><p class="muted">${admin ? "Upload, organize and publish learning materials." : "Browse available materials or submit a paper request."}</p></div></div>${!admin && title === "Request Papers" ? `<div class="panel request-panel"><h2>Can’t find your paper?</h2><p class="muted">Submit a request and we’ll notify you when matching material is published.</p><form id="requestForm" class="form-grid"><div class="field"><label>Paper title</label><input name="title" required placeholder="e.g. KCSE Mathematics 2023"></div><div class="field"><label>Subject</label><input name="subject" required placeholder="Mathematics"></div><div class="field"><label>Level / year</label><input name="level" placeholder="Form 4 / 2023"></div><div class="full"><button class="btn">Submit paper request</button></div></form></div>` : ""}${admin ? `<div class="panel"><h2>Upload a new paper</h2><form id="uploadForm" class="form-grid"><div class="field"><label>Paper title</label><input name="title" required></div><div class="field"><label>Subject</label><input name="subject" required placeholder="Mathematics, English..."></div><div class="field"><label>Paper type</label><select name="type"><option>Revision Paper</option><option>Past Paper</option><option>Marking Scheme</option><option>Notes</option></select></div><div class="field"><label>Price (KES)</label><input name="price" type="number" min="0" max="1000000" step="1" value="${d.settings.paperPrice}" required><small class="muted">Whole shillings; KSh 0 = free paper.</small></div><div class="field"><label>Document (PDF, Word, Excel, PowerPoint, CSV, TXT, ODT/ODS/ODP, RTF)</label><input name="file" type="file" accept=".pdf,.doc,.docx,.xls,.xlsx,.ppt,.pptx,.csv,.txt,.rtf,.odt,.ods,.odp" required></div><div class="field"><label>Description</label><input name="description"></div><div class="full"><button class="btn">Upload paper</button></div></form></div>` : ""}<div class="panel"><div class="panel-head"><h2>Available papers</h2><span class="muted" id="paperCount" aria-live="polite"></span></div>${filterBar(papers)}<p class="muted hidden" id="noPapersMatch">No papers match your search and filters. <button class="link" type="button" id="clearPaperSearch">Clear search</button></p><div class="paper-grid">${
       applyFilter(papers.filter((x) => admin || x.available))
         .map((p) => paperCard(p, admin))
-        .join("") || '<p class="muted">No papers published yet.</p>'
+        .join("") ||
+      '<p class="muted">No papers match yet. Try clearing the search or filters.</p>'
     }</div></div>`;
   if (title === "Manage Members")
     return `<div class="welcome"><div><h1>Manage Members</h1><p class="muted">Registered learners and their accounts.</p></div></div><div class="panel"><div class="table-wrap"><table><tr><th>Learner</th><th>Username</th><th>Email</th><th>Phone</th><th>Joined</th><th>Account access</th></tr>${
@@ -439,9 +496,17 @@ function pageContent(d, admin) {
       '<tr><td colspan="6" class="muted">No learner accounts yet.</td></tr>'
     }</table></div><p class="muted">A reset immediately signs out existing sessions and displays a temporary password once. The learner must set a new password at next sign-in; share the temporary password privately.</p></div>`;
   if (title === "System Settings")
-    return `<div class="welcome"><div><h1>System Settings</h1><p class="muted">Configure portal details and administrator-set service prices.</p></div></div><div class="panel"><form id="settingsForm" class="form-grid"><div class="field full"><label>Portal name</label><input name="portalName" value="${esc(d.settings.portalName)}"></div><div class="field"><label>Default paper price (KES)</label><input name="paperPrice" type="number" min="0" max="1000000" step="1" value="${d.settings.paperPrice}" required></div><div class="field"><label>Results request fee (KES)</label><input name="resultsRequestPrice" type="number" min="0" max="1000000" step="1" value="${Number(d.settings.resultsRequestPrice || 0)}" required></div><div class="field"><label>Failed-exam refer registration fee (KES)</label><input name="referRegistrationPrice" type="number" min="0" max="1000000" step="1" value="${Number(d.settings.referRegistrationPrice || 0)}" required></div><div class="field"><label for="loginDesign">Welcome/login design</label><select id="loginDesign" name="loginDesign"><option value="cdacc" ${d.settings.loginDesign === "cdacc" ? "selected" : ""}>CDACC sample welcome</option><option value="classic" ${d.settings.loginDesign === "classic" ? "selected" : ""}>Existing Comreds login</option><option value="navy" ${d.settings.loginDesign === "navy" ? "selected" : ""}>Navy and teal</option></select><small class="muted">Applies to signed-out visitors only. Login fields, accounts and sign-in behavior stay the same.</small></div><div class="field"><label>Admin WhatsApp / M-Pesa default phone</label><input name="supportPhone" type="tel" placeholder="07XXXXXXXX or +2547XXXXXXXX" value="${esc(d.settings.supportPhone)}"><small class="muted">Use a Kenyan mobile number; it is saved in +254… format and used for the floating WhatsApp support button.</small></div><div class="full"><button class="btn">Save settings</button></div></form><p class="muted">Set either academic service fee to KSh 0 to temporarily disable new requests of that type. Existing requests keep their original price snapshot. Prices are whole Kenyan shillings. This number is also the WhatsApp support contact. It is used as the default STK checkout phone when a learner has no saved phone. Enter 07… or 01… locally; the portal stores the canonical +254… format. Daraja credentials remain server-only.</p></div>`;
+    return `<div class="welcome"><div><h1>System Settings</h1><p class="muted">Configure portal details and administrator-set service prices.</p></div></div><div class="panel"><form id="settingsForm" class="form-grid"><div class="field full"><label>Portal name</label><input name="portalName" value="${esc(d.settings.portalName)}"></div><div class="field"><label>Default paper price (KES)</label><input name="paperPrice" type="number" min="0" max="1000000" step="1" value="${d.settings.paperPrice}" required></div><div class="field"><label>Results request fee (KES)</label><input name="resultsRequestPrice" type="number" min="0" max="1000000" step="1" value="${Number(d.settings.resultsRequestPrice || 0)}" required></div><div class="field"><label>Failed-exam refer registration fee (KES)</label><input name="referRegistrationPrice" type="number" min="0" max="1000000" step="1" value="${Number(d.settings.referRegistrationPrice || 0)}" required></div><div class="field"><label for="loginDesign">Welcome/login design</label><select id="loginDesign" name="loginDesign"><option value="cdacc" ${d.settings.loginDesign === "cdacc" ? "selected" : ""}>CDACC sample welcome</option><option value="classic" ${d.settings.loginDesign === "classic" ? "selected" : ""}>Existing Comreds login</option><option value="navy" ${d.settings.loginDesign === "navy" ? "selected" : ""}>Navy and teal</option></select><small class="muted">Applies to signed-out visitors only. Login fields, accounts and sign-in behavior stay the same.</small></div><div class="field"><label>Admin WhatsApp support phone</label><input name="supportPhone" type="tel" placeholder="07XXXXXXXX or +2547XXXXXXXX" value="${esc(d.settings.supportPhone)}"><small class="muted">Use a Kenyan mobile number; it is saved in +254… format and used for the floating WhatsApp support button.</small></div><div class="full"><button class="btn">Save settings</button></div></form><p class="muted">Set either academic service fee to KSh 0 to temporarily disable new requests of that type. Existing requests keep their original price snapshot. Prices are whole Kenyan shillings. This number is also the WhatsApp support contact. M-Pesa prompts are sent only to the learner's own entered or saved number, never to this support number. Enter 07… or 01… locally; the portal stores the canonical +254… format. Daraja credentials remain server-only.</p></div>`;
   if (title === "Emergency Papers")
-    return `<div class="welcome"><div><h1>Emergency Papers & Notices</h1><p class="muted">Urgent revision materials and important updates.</p></div></div>${admin ? `<div class="panel"><h2>Publish notice</h2><form id="noticeForm"><div class="field"><label>Title</label><input name="title" required></div><div class="field"><label>Message</label><textarea name="body" required></textarea></div><button class="btn">Publish notice</button></form></div>` : ""}<div class="panel">${notices.map((n) => `<div class="notice"><b>📢 ${esc(n.title)}</b><div>${esc(n.body)}</div><small>${new Date(n.createdAt).toLocaleString()}</small></div>`).join("")}</div>`;
+    return `<div class="welcome"><div><h1>Emergency Papers & Notices</h1><p class="muted">Urgent revision materials and important updates.</p></div></div>${admin ? `<div class="panel"><h2>Publish notice</h2><form id="noticeForm"><div class="field"><label>Title</label><input name="title" required></div><div class="field"><label>Message</label><textarea name="body" required></textarea></div><button class="btn">Publish notice</button></form></div>` : ""}<div class="panel">${
+      notices
+        .filter((n) => !n.expiresAt || new Date(n.expiresAt) >= new Date())
+        .map(
+          (n) =>
+            `<div class="notice"><b>📢 ${esc(n.title)}</b><div>${esc(n.body)}</div><small>${new Date(n.createdAt).toLocaleString()}</small></div>`,
+        )
+        .join("") || '<p class="muted">No current notices.</p>'
+    }</div>`;
   if (title === "Requests & Orders" || title === "My Papers")
     return `<div class="welcome"><div><h1>${title}</h1><p class="muted">Track requests and paper access.</p></div></div><div class="panel"><div class="table-wrap"><table><tr><th>Paper</th>${admin ? "<th>Student</th>" : ""}<th>Subject</th><th>Amount</th><th>Status</th><th>Date</th>${admin ? "<th>Update</th>" : "<th>Action</th>"}</tr>${
       req
@@ -561,7 +626,33 @@ function pageContent(d, admin) {
     return `<div class="welcome"><div><h1>${d.user.mustChangePassword ? "Set a new password" : "Account security"}</h1><p class="muted">${d.user.mustChangePassword ? "Your administrator issued a temporary password. Choose a new password to unlock the portal." : "Rotate your password; your current session will be signed out afterward."}</p></div></div><div class="panel"><form id="passwordForm" class="form-grid">${d.user.mustChangePassword ? "" : `<div class="field"><label>Current password</label><input name="currentPassword" type="password" autocomplete="current-password" required></div>`}<div class="field"><label>New password (12 characters minimum)</label><input name="newPassword" type="password" minlength="12" autocomplete="new-password" required></div><div class="field"><label>Confirm new password</label><input name="confirmPassword" type="password" minlength="12" autocomplete="new-password" required></div><div class="full"><button class="btn">${d.user.mustChangePassword ? "Set new password" : "Change password"}</button></div></form></div>`;
   if (title === "My Profile")
     return `<div class="welcome"><div><h1>My Profile</h1><p class="muted">Your learner account information and profile photo.</p></div></div><div class="panel profile-panel"><div class="profile-photo">${avatarMarkup(d.user, "profile-avatar")}<div><h2>Profile photo</h2><p class="muted">JPEG, PNG or WebP, up to 3 MB.</p><label class="btn upload-label" for="avatarFile">Choose photo</label><input class="hidden" id="avatarFile" type="file" accept="image/jpeg,image/png,image/webp"><p id="avatarMessage" class="muted" aria-live="polite"></p></div></div></div><div class="panel"><form id="profileForm" class="form-grid"><div class="field"><label>Full name</label><input name="name" maxlength="100" required value="${esc(d.user.name)}"></div><div class="field"><label>Username</label><input name="username" minlength="3" maxlength="32" pattern="[A-Za-z0-9][A-Za-z0-9._-]{2,31}" autocomplete="username" value="${esc(d.user.username || "")}" placeholder="Set a username for future sign-ins"></div><div class="field"><label>Email</label><input value="${esc(d.user.email)}" disabled></div><div class="field"><label>Phone</label><input name="phone" value="${esc(d.user.phone || "")}" placeholder="07XXXXXXXX"></div><div class="full"><button class="btn">Save profile</button></div></form><p class="muted">You can keep using your email or sign in with your username. Leave username blank to keep your current username.</p></div>`;
-  return `<div class="welcome"><div><h1>${admin ? "Admin Dashboard" : `Welcome, ${esc(d.user.name)} 👋`}</h1><p class="muted">${admin ? "Monitor portal activity, papers and payments." : "Access your revision papers, track your payments and stay updated."}</p></div></div><div class="stats"><div class="stat blue"><div class="stat-icon">${admin ? "♙" : "▤"}</div><span>${admin ? "Total Students" : "Total Requests"}</span><b>${admin ? users.filter((x) => x.role === "student").length : req.length}</b><small>${admin ? "Registered learners" : "This month"}</small></div><div class="stat green"><div class="stat-icon">✓</div><span>${admin ? "Total Papers" : "Papers Downloaded"}</span><b>${admin ? papers.length : paid}</b><small>${admin ? "Uploaded materials" : "This month"}</small></div><div class="stat orange"><div class="stat-icon">▣</div><span>${admin ? "Total Revenue" : "Total Spent"}</span><b>KSh ${admin ? pays.filter((x) => x.status === "success").reduce((a, x) => a + x.amount, 0) : pays.filter((x) => x.status === "success").reduce((a, x) => a + x.amount, 0)}</b><small>This month</small></div><div class="stat purple"><div class="stat-icon">◷</div><span>Pending Requests</span><b>${pending}</b><small>${admin ? "Awaiting action" : "Awaiting availability"}</small></div></div>${admin ? `<div class="insight-grid"><div class="panel chart-panel"><div class="panel-head"><h2>Transactions Overview</h2><span class="muted">This month⌄</span></div><div class="chart-bars">${[35, 52, 43, 68, 57, 74, 63, 82, 66, 88, 76, 94].map((v, i) => `<i style="height:${v}%" title="Week ${i + 1}"></i>`).join("")}</div><div class="chart-legend"><span><b class="dot success"></b>Successful</span><span><b class="dot failed"></b>Failed</span></div></div><div class="panel status-panel"><div class="panel-head"><h2>Request Status</h2><span class="donut">${req.length}</span></div><div class="status-row"><span class="dot success"></span>Delivered <b>${countSafe(req, (x) => x.status === "delivered")}</b></div><div class="status-row"><span class="dot pending"></span>Pending <b>${pending}</b></div><div class="status-row"><span class="dot processing"></span>Processing <b>${countSafe(req, (x) => x.status === "processing")}</b></div></div></div>` : ""}<div class="layout"><div><div class="panel"><div class="panel-head"><h2>${admin ? "Recent Paper Requests" : "Recent Paper Requests"}</h2><button class="link" data-goto="${admin ? "Requests & Orders" : "Request Papers"}">View all →</button></div><div class="table-wrap"><table><tr><th>Paper</th>${admin ? "<th>Student</th>" : ""}<th>Status</th><th>Date</th></tr>${
+  return `<div class="welcome"><div><h1>${admin ? "Admin Dashboard" : `Welcome, ${esc(d.user.name)} 👋`}</h1><p class="muted">${admin ? "Monitor portal activity, papers and payments." : "Access your revision papers, track your payments and stay updated."}</p></div></div><div class="stats"><div class="stat blue"><div class="stat-icon">${admin ? "♙" : "▤"}</div><span>${admin ? "Total Students" : "Total Requests"}</span><b>${admin ? users.filter((x) => x.role === "student").length : req.length}</b><small>${admin ? "Registered learners" : "All requests"}</small></div><div class="stat green"><div class="stat-icon">✓</div><span>${admin ? "Total Papers" : "Papers Downloaded"}</span><b>${admin ? papers.length : paid}</b><small>${admin ? "Uploaded materials" : "This month"}</small></div><div class="stat orange"><div class="stat-icon">▣</div><span>${admin ? "Total Revenue" : "Total Spent"}</span><b>KSh ${admin ? pays.filter((x) => x.status === "success").reduce((a, x) => a + x.amount, 0) : pays.filter((x) => x.status === "success").reduce((a, x) => a + x.amount, 0)}</b><small>All time</small></div><div class="stat purple"><div class="stat-icon">◷</div><span>Pending Requests</span><b>${pending}</b><small>${admin ? "Awaiting action" : "Awaiting availability"}</small></div></div>${
+    admin
+      ? `<div class="insight-grid"><div class="panel chart-panel"><div class="panel-head"><h2>Transactions Overview</h2><span class="muted">Last 7 days</span></div><div class="chart-bars">${(() => {
+          const days = [...Array(7)].map((_, i) => {
+            const d = new Date();
+            d.setDate(d.getDate() - 6 + i);
+            return d;
+          });
+          const sums = days.map((d) =>
+            pays
+              .filter(
+                (x) =>
+                  x.status === "success" &&
+                  new Date(x.createdAt).toDateString() === d.toDateString(),
+              )
+              .reduce((t, x) => t + Number(x.amount || 0), 0),
+          );
+          const max = Math.max(1, ...sums);
+          return sums
+            .map(
+              (v, i) =>
+                `<i style="height:${Math.max(4, Math.round((v / max) * 100))}%" title="${days[i].toLocaleDateString()}: KSh ${v.toLocaleString()}"></i>`,
+            )
+            .join("");
+        })()}</div><div class="chart-legend"><span><b class="dot success"></b>Successful</span><span><b class="dot failed"></b>Failed</span></div></div><div class="panel status-panel"><div class="panel-head"><h2>Request Status</h2><span class="donut">${req.length}</span></div><div class="status-row"><span class="dot success"></span>Delivered <b>${countSafe(req, (x) => x.status === "delivered")}</b></div><div class="status-row"><span class="dot pending"></span>Pending <b>${pending}</b></div><div class="status-row"><span class="dot processing"></span>Processing <b>${countSafe(req, (x) => x.status === "processing")}</b></div></div></div>`
+      : ""
+  }<div class="layout"><div><div class="panel"><div class="panel-head"><h2>${admin ? "Recent Paper Requests" : "Recent Paper Requests"}</h2><button class="link" data-goto="${admin ? "Requests & Orders" : "Request Papers"}">View all →</button></div><div class="table-wrap"><table><tr><th>Paper</th>${admin ? "<th>Student</th>" : ""}<th>Status</th><th>Date</th></tr>${
     req
       .slice(0, 6)
       .map(
@@ -599,29 +690,93 @@ function paperCard(p, admin) {
     (state.data.requests || []).some(
       (r) => r.paperId === p.id && r.status === "paid",
     );
-  return `<article class="paper"><div class="paper-kicker">${esc(p.type)} · ${esc(p.level || "All levels")}</div><h3>📄 ${esc(p.title)}</h3><div class="muted">${esc(p.subject)} · ${esc(p.year || "Current")}</div><p>${esc(p.description || "Revision material available for learners.")}</p><b>KSh ${p.price}</b> <small class="muted">· ⬇ ${p.downloads || 0}</small>${Date.now() - new Date(p.createdAt) < 6048e5 ? ' <span class="newtag">NEW</span>' : ""}${p.available ? "" : ' <small class="muted">(archived)</small>'}<br>${admin ? "" : `<button class="icon" data-fav="${p.id}">${(state.data.favorites || []).includes(p.id) ? "♥ Saved" : "♡ Save"}</button> <a class="icon" target="_blank" rel="noopener" href="https://wa.me/?text=${encodeURIComponent(p.title + " – " + location.origin)}">Share</a><br>`}${admin ? `<div class="row-actions"><button class="btn" data-edit="${p.id}">Rename / Edit</button> <button class="btn" data-catalog-paper-archive="${esc(p.id)}" data-archive-action="${p.available ? "archive" : "restore"}">${p.available ? "Archive" : "Restore"}</button> <button class="btn" data-del="${p.id}">Delete</button></div>` : own ? `<button class="btn" data-download="${p.id}">Download</button>` : `<button class="btn" data-buy="${p.id}">Buy &amp; download</button>`}</article>`;
+  const free = Number(p.price) === 0;
+  return `<article class="paper"><div class="paper-kicker">${esc(p.type)} · ${esc(p.level || "All levels")}${p.semester ? ` · ${esc(p.semester)}` : ""}</div><h3>📄 ${esc(p.title)}</h3><div class="muted">${esc(p.subject)} · ${esc(p.year || "Current")}</div><p>${esc(p.description || "Revision material available for learners.")}</p><b>${free ? "FREE" : `KSh ${Number(p.price).toLocaleString()}`}</b> <small class="muted">· ⬇ ${p.downloads || 0} downloads</small>${Date.now() - new Date(p.createdAt) < 6048e5 ? ' <span class="newtag">NEW</span>' : ""}${p.available ? "" : ' <small class="muted">(archived)</small>'}<br>${admin ? "" : `<button class="icon" data-fav="${esc(p.id)}">${(state.data.favorites || []).includes(p.id) ? "♥ Saved" : "♡ Save"}</button> <a class="icon" target="_blank" rel="noopener" href="https://wa.me/?text=${encodeURIComponent(p.title + " – " + location.origin)}">Share</a><br>`}${admin ? `<div class="row-actions"><button class="btn" data-edit="${esc(p.id)}">Rename / Edit</button> <button class="btn" data-catalog-paper-archive="${esc(p.id)}" data-archive-action="${p.available ? "archive" : "restore"}">${p.available ? "Archive" : "Restore"}</button> <button class="btn" data-del="${esc(p.id)}">Delete</button></div>` : own ? `<button class="btn" data-download="${esc(p.id)}">Download</button>` : `<button class="btn" data-buy="${esc(p.id)}">${free ? "Get free download" : "Buy &amp; download"}</button>`}</article>`;
+}
+function defaultFilters() {
+  return {
+    subject: "",
+    type: "",
+    level: "",
+    year: "",
+    sort: "new",
+    saved: false,
+  };
 }
 function applyFilter(l) {
-  const f = state.f || (state.f = { subject: "", sort: "new", saved: false });
+  const f = state.f || (state.f = defaultFilters()),
+    q = String(state.q || "")
+      .trim()
+      .toLowerCase();
   return l
     .filter(
       (p) =>
         (!f.subject || p.subject === f.subject) &&
-        (!f.saved || (state.data.favorites || []).includes(p.id)),
+        (!f.type || p.type === f.type) &&
+        (!f.level || p.level === f.level) &&
+        (!f.year || String(p.year) === f.year) &&
+        (!f.saved || (state.data.favorites || []).includes(p.id)) &&
+        (!q ||
+          [
+            p.title,
+            p.subject,
+            p.type,
+            p.level,
+            p.year,
+            p.semester,
+            p.description,
+          ]
+            .join(" ")
+            .toLowerCase()
+            .includes(q)),
     )
     .sort((x, y) =>
       f.sort === "cheap"
         ? x.price - y.price
-        : f.sort === "popular"
-          ? y.downloads - x.downloads
-          : new Date(y.createdAt) - new Date(x.createdAt),
+        : f.sort === "expensive"
+          ? y.price - x.price
+          : f.sort === "popular"
+            ? y.downloads - x.downloads
+            : f.sort === "title"
+              ? String(x.title).localeCompare(String(y.title))
+              : new Date(y.createdAt) - new Date(x.createdAt),
     );
 }
 function filterBar(ps) {
-  const f = state.f || (state.f = { subject: "", sort: "new", saved: false }),
+  const f = state.f || (state.f = defaultFilters()),
     o = (v, t) =>
-      `<option value="${v}" ${f.sort === v ? "selected" : ""}>${t}</option>`;
-  return `<div class="filters"><select id="fSubject"><option value="">All subjects</option>${[...new Set(ps.map((p) => p.subject))].map((s) => `<option ${f.subject === s ? "selected" : ""}>${esc(s)}</option>`).join("")}</select><select id="fSort">${o("new", "Newest")}${o("cheap", "Cheapest")}${o("popular", "Most downloaded")}</select><label class="chk"><input type="checkbox" id="fSaved" ${f.saved ? "checked" : ""}> ♥ Saved</label><button class="icon" type="button" id="resetFilters">Start fresh</button></div>`;
+      `<option value="${v}" ${f.sort === v ? "selected" : ""}>${t}</option>`,
+    select = (id, label, values, current) =>
+      `<label class="filter-field"><span>${label}</span><select id="${id}"><option value="">All ${label.toLowerCase()}s</option>${[
+        ...new Set(values.filter(Boolean).map(String)),
+      ]
+        .sort()
+        .map(
+          (v) =>
+            `<option value="${esc(v)}" ${current === v ? "selected" : ""}>${esc(v)}</option>`,
+        )
+        .join("")}</select></label>`;
+  return `<div class="filters">${select(
+    "fSubject",
+    "Subject",
+    ps.map((p) => p.subject),
+    f.subject,
+  )}${select(
+    "fType",
+    "Type",
+    ps.map((p) => p.type),
+    f.type,
+  )}${select(
+    "fLevel",
+    "Level",
+    ps.map((p) => p.level),
+    f.level,
+  )}${select(
+    "fYear",
+    "Year",
+    ps.map((p) => p.year),
+    f.year,
+  )}<label class="filter-field"><span>Sort</span><select id="fSort">${o("new", "Newest")}${o("cheap", "Cheapest")}${o("expensive", "Highest price")}${o("popular", "Most downloaded")}${o("title", "Title A–Z")}</select></label><label class="chk"><input type="checkbox" id="fSaved" ${f.saved ? "checked" : ""}> ♥ Saved</label><button class="icon" type="button" id="resetFilters">Clear filters</button></div>`;
 }
 function adminCharts(pays, req) {
   const days = [...Array(7)].map((_, i) => {
@@ -852,25 +1007,38 @@ function wire(admin) {
       }
     };
   });
-  const fl = state.f || (state.f = { subject: "", sort: "new", saved: false });
-  document.querySelector("#fSubject")?.addEventListener("change", (e) => {
-    fl.subject = e.target.value;
-    render();
-  });
-  document.querySelector("#fSort")?.addEventListener("change", (e) => {
-    fl.sort = e.target.value;
-    render();
-  });
+  const fl = state.f || (state.f = defaultFilters());
+  for (const [selector, key] of [
+    ["#fSubject", "subject"],
+    ["#fType", "type"],
+    ["#fLevel", "level"],
+    ["#fYear", "year"],
+    ["#fSort", "sort"],
+  ])
+    document.querySelector(selector)?.addEventListener("change", (e) => {
+      fl[key] = e.target.value;
+      render();
+    });
   document.querySelector("#fSaved")?.addEventListener("change", (e) => {
     fl.saved = e.target.checked;
     render();
   });
-  document.querySelector("#resetFilters")?.addEventListener("click", () => {
-    state.f = { subject: "", sort: "new", saved: false };
-    const globalSearch = document.querySelector("#search");
-    if (globalSearch) globalSearch.value = "";
+  const clearPaperFilters = () => {
+    state.f = defaultFilters();
+    state.q = "";
     render();
-  });
+  };
+  document
+    .querySelector("#resetFilters")
+    ?.addEventListener("click", clearPaperFilters);
+  document
+    .querySelector("#clearPaperSearch")
+    ?.addEventListener("click", clearPaperFilters);
+  const paperCount = document.querySelector("#paperCount");
+  if (paperCount) {
+    const shown = document.querySelectorAll(".paper-grid .paper").length;
+    paperCount.textContent = `${shown} paper${shown === 1 ? "" : "s"} shown`;
+  }
   document.querySelectorAll("[data-fav]").forEach(
     (b) =>
       (b.onclick = async () => {
@@ -1619,7 +1787,13 @@ async function buy(paperId) {
     return;
   }
   const p = state.data.papers.find((x) => x.id === paperId);
-  if (p && !confirm(`Pay KSh ${p.price} for "${p.title}" using M-Pesa?`))
+  if (
+    p &&
+    Number(p.price) > 0 &&
+    !confirm(
+      `Pay KSh ${Number(p.price).toLocaleString()} for "${p.title}" using M-Pesa?`,
+    )
+  )
     return;
   state.buying = true;
   try {
@@ -1632,6 +1806,12 @@ async function buy(paperId) {
         body: JSON.stringify({ paperId }),
       });
       r = x.request || x;
+    }
+    if (r.status === "paid") {
+      toast("This paper is free — your download is starting.");
+      await load();
+      location.href = "/api/download/" + paperId;
+      return;
     }
     await startPay(r.id, paperId);
   } catch (e) {

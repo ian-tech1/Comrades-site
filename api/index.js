@@ -18,6 +18,15 @@ import {
   validateResultsRequest,
 } from "./results.js";
 import { detectAvatarMime, validateReferRequest } from "./service-requests.js";
+import {
+  documentHeaderMatches,
+  isUuid,
+  isValidEmail,
+  mimeForExtension,
+  normalizeStkPhone,
+  sanitizeCatalogQuery,
+  wholeKesAmount,
+} from "./payment-guard.js";
 export const config = { api: { bodyParser: false }, maxDuration: 30 };
 const _clean = (v) =>
     typeof v === "string"
@@ -78,22 +87,6 @@ const ALLOWED_EXTENSIONS = [
   ".ods",
   ".odp",
 ];
-const ALLOWED_MIME_TYPES = [
-  "application/pdf",
-  "application/msword",
-  "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
-  "application/vnd.ms-excel",
-  "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-  "application/vnd.ms-powerpoint",
-  "application/vnd.openxmlformats-officedocument.presentationml.presentation",
-  "text/csv",
-  "text/plain",
-  "application/rtf",
-  "application/vnd.oasis.opendocument.text",
-  "application/vnd.oasis.opendocument.spreadsheet",
-  "application/vnd.oasis.opendocument.presentation",
-  "application/octet-stream",
-];
 process.on("unhandledRejection", (e) =>
   console.error("Unhandled rejection:", e),
 );
@@ -150,7 +143,7 @@ function clearSession(res) {
 function session(req) {
   try {
     const [p, s] = (cookies(req).comreds_session || "").split(".");
-    if (!p || s !== sign(p)) return null;
+    if (!p || !s || !safeEquals(s, sign(p))) return null;
     const v = JSON.parse(Buffer.from(p, "base64url").toString());
     return v.exp > Date.now() ? v : null;
   } catch {
@@ -214,10 +207,28 @@ async function bodyJson(req) {
   let n = 0;
   for await (const c of req) {
     n += c.length;
-    if (n > 2e6) throw Error("Request too large.");
+    if (n > 2e6) {
+      const error = Error("Request too large.");
+      error.status = 413;
+      throw error;
+    }
     a.push(c);
   }
-  return a.length ? JSON.parse(Buffer.concat(a).toString()) : {};
+  if (!a.length) return {};
+  let parsed;
+  try {
+    parsed = JSON.parse(Buffer.concat(a).toString());
+  } catch {
+    const error = Error("Request body must be valid JSON.");
+    error.status = 400;
+    throw error;
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    const error = Error("Request body must be a JSON object.");
+    error.status = 400;
+    throw error;
+  }
+  return parsed;
 }
 function clientIpHash(req) {
   const ip = String(
@@ -236,7 +247,8 @@ function clientIpHash(req) {
     : null;
 }
 async function bootstrapAdmin() {
-  if (!env.ADMIN_EMAIL || !env.ADMIN_PASSWORD) return;
+  if (!env.ADMIN_EMAIL || !env.ADMIN_PASSWORD || env.ADMIN_PASSWORD.length < 12)
+    return;
   const { data } = await db
     .from("profiles")
     .select("id")
@@ -520,6 +532,7 @@ async function queryStk(id) {
   if (!ts) throw Error("Could not generate the Daraja timestamp.");
   const r = await fetch(host + "/mpesa/stkpushquery/v1/query", {
     method: "POST",
+    signal: AbortSignal.timeout(15000),
     headers: {
       authorization: "Bearer " + token,
       "content-type": "application/json",
@@ -555,6 +568,7 @@ async function darajaToken() {
   const r = await fetch(
       host + "/oauth/v1/generate?grant_type=client_credentials",
       {
+        signal: AbortSignal.timeout(15000),
         headers: {
           authorization:
             "Basic " +
@@ -581,6 +595,10 @@ function darajaCallbackUrl() {
   return callback.toString();
 }
 async function startSTK(phone, amount, account) {
+  if (wholeKesAmount(amount) === null)
+    throw Error(
+      "STK amount must be a whole-shilling amount of at least KSh 1.",
+    );
   const prodMode =
       String(env.DARAJA_ENV || "sandbox").toLowerCase() === "production",
     sc0 = String(env.DARAJA_SHORTCODE || "174379");
@@ -607,7 +625,7 @@ async function startSTK(phone, amount, account) {
     ),
     Timestamp: ts,
     TransactionType: env.DARAJA_TRANSACTION_TYPE || "CustomerPayBillOnline",
-    Amount: Math.max(1, Math.round(amount)),
+    Amount: amount,
     PartyA: msisdn,
     PartyB: String(env.DARAJA_PARTY_B || shortcode).trim(),
     PhoneNumber: msisdn,
@@ -617,6 +635,7 @@ async function startSTK(phone, amount, account) {
   };
   const r = await fetch(host + "/mpesa/stkpush/v1/processrequest", {
       method: "POST",
+      signal: AbortSignal.timeout(20000),
       headers: {
         authorization: "Bearer " + token,
         "content-type": "application/json",
@@ -643,22 +662,32 @@ function parseMultipart(req) {
   return new Promise((resolve, reject) => {
     const bb = Busboy({
         headers: req.headers,
-        limits: { fileSize: 4 * 1024 * 1024, files: 1 },
+        limits: {
+          fileSize: 4 * 1024 * 1024,
+          files: 1,
+          fields: 20,
+          fieldSize: 4096,
+          parts: 25,
+        },
       }),
       fields = {},
       chunks = [];
-    let info = null;
+    let info = null,
+      truncated = false;
     bb.on("field", (n, v) => (fields[n] = v));
     bb.on("file", (n, stream, meta) => {
       info = meta;
       stream.on("data", (c) => chunks.push(c));
-      stream.on("limit", () =>
-        reject(Error("Server fallback uploads are limited to 4 MB.")),
-      );
+      stream.on("limit", () => {
+        truncated = true;
+        stream.resume();
+      });
     });
     bb.on("error", reject);
     bb.on("close", () =>
-      resolve({ fields, info, buffer: Buffer.concat(chunks) }),
+      truncated
+        ? reject(Error("Server fallback uploads are limited to 4 MB."))
+        : resolve({ fields, info, buffer: Buffer.concat(chunks) }),
     );
     req.pipe(bb);
   });
@@ -840,7 +869,12 @@ async function route(req, res) {
       ),
       problems = rs
         .map((x, i) =>
-          x.error ? { table: names[i], error: x.error.message } : null,
+          x.error
+            ? {
+                table: names[i],
+                error: "Missing or inaccessible table/columns.",
+              }
+            : null,
         )
         .filter(Boolean),
       [
@@ -866,12 +900,12 @@ async function route(req, res) {
       papersStorageReady,
       avatarStorageReady,
       storageError: bErr
-        ? bErr.message
+        ? "The papers bucket could not be verified."
         : !papersStorageReady
           ? "The papers bucket must exist and remain private."
           : undefined,
       avatarStorageError: avatarError
-        ? avatarError.message
+        ? "The avatars bucket could not be verified."
         : !avatarStorageReady
           ? "The avatars bucket must be private with a 3 MB limit and JPEG/PNG/WebP MIME types."
           : undefined,
@@ -894,17 +928,27 @@ async function route(req, res) {
   }
   if (method === "POST" && path === "/api/register") {
     const b = await bodyJson(req),
-      name = String(b.name || "").trim(),
+      name = String(b.name || "")
+        .trim()
+        .slice(0, 100),
       username = normalizeUsername(b.username),
       email = String(b.email || "")
         .trim()
         .toLowerCase(),
-      password = String(b.password || "");
-    if (!name || !email || !isValidUsername(username) || password.length < 8)
+      phone = b.phone ? normalizeStkPhone(b.phone) : "";
+    password = String(b.password || "");
+    if (
+      !name ||
+      !isValidEmail(email) ||
+      !isValidUsername(username) ||
+      password.length < 8 ||
+      password.length > 128 ||
+      (b.phone && !phone)
+    )
       return fail(
         res,
         400,
-        "Choose a username (3–32 letters, numbers, dots, dashes or underscores), enter a name and email, and use a password of at least 8 characters.",
+        "Choose a username (3–32 letters, numbers, dots, dashes or underscores), enter a name and a valid email, use a password of 8–128 characters, and a valid Kenyan mobile number if you provide one.",
       );
     const salt = crypto.randomBytes(16).toString("hex"),
       hash = crypto.scryptSync(password, salt, 64).toString("hex"),
@@ -914,7 +958,7 @@ async function route(req, res) {
           name,
           username,
           email,
-          phone: String(b.phone || ""),
+          phone: phone ? `+${phone}` : "",
           role: "student",
           password_salt: salt,
           password_hash: hash,
@@ -974,12 +1018,19 @@ async function route(req, res) {
       if (legacy.error) throw legacy.error;
       data = legacy.data;
     }
-    const passwordMatches = data
-      ? crypto.timingSafeEqual(
-          crypto.scryptSync(String(b.password || ""), data.password_salt, 64),
-          Buffer.from(data.password_hash, "hex"),
-        )
-      : false;
+    const storedHash = data
+        ? Buffer.from(data.password_hash || "", "hex")
+        : null,
+      candidate = crypto.scryptSync(
+        String(b.password || "").slice(0, 256),
+        data?.password_salt || "comreds-unknown-account",
+        64,
+      ),
+      passwordMatches = Boolean(
+        data &&
+          storedHash.length === candidate.length &&
+          crypto.timingSafeEqual(candidate, storedHash),
+      );
     const { error: eventError } = await db.from("login_events").insert({
       user_id: data?.id || null,
       email: identifier,
@@ -1023,18 +1074,27 @@ async function route(req, res) {
     const [s, rr, pp, pa, nn, uu, nt, ff, resultRows, referRows] =
       await Promise.all([
         getSettings(),
+        (u.role === "admin"
+          ? db.from("paper_requests").select("*")
+          : db.from("paper_requests").select("*").eq("user_id", u.id)
+        )
+          .order("created_at", { ascending: false })
+          .limit(1000),
         db
-          .from("paper_requests")
+          .from("papers")
           .select("*")
-          .order("created_at", { ascending: false }),
-        db.from("papers").select("*").order("created_at", { ascending: false }),
-        db
-          .from("payments")
-          .select("*")
-          .order("created_at", { ascending: false }),
+          .order("created_at", { ascending: false })
+          .limit(1000),
+        (u.role === "admin"
+          ? db.from("payments").select("*")
+          : db.from("payments").select("*").eq("user_id", u.id)
+        )
+          .order("created_at", { ascending: false })
+          .limit(1000),
         db
           .from("notices")
           .select("*")
+          .or(`expires_at.is.null,expires_at.gte.${now()}`)
           .order("created_at", { ascending: false })
           .limit(50),
         u.role === "admin"
@@ -1552,9 +1612,12 @@ async function route(req, res) {
     const u = await requireUser(req, res),
       id = path.split("/").pop();
     if (!u) return;
+    if (!isUuid(id)) return fail(res, 404, "Results document not found.");
     const { data: request, error } = await db
       .from("result_requests")
-      .select("id,user_id,status,result_storage_path,result_file_name")
+      .select(
+        "id,user_id,status,payment_status,result_storage_path,result_file_name",
+      )
       .eq("id", id)
       .maybeSingle();
     if (error) throw error;
@@ -1562,6 +1625,12 @@ async function route(req, res) {
       return fail(res, 404, "Results document not found.");
     if (request.status !== "completed" || !request.result_storage_path)
       return fail(res, 404, "Results document is not available yet.");
+    if (u.role !== "admin" && request.payment_status !== "paid")
+      return fail(
+        res,
+        403,
+        "Complete payment for this service before downloading.",
+      );
     const { data: link, error: linkError } = await supabase.storage
       .from(BUCKET)
       .createSignedUrl(request.result_storage_path, 120, {
@@ -1569,36 +1638,57 @@ async function route(req, res) {
       });
     if (linkError) throw linkError;
     res.statusCode = 302;
-    res.setHeader("cache-control", "no-store");
+    res.setHeader("cache-control", "private, no-store");
+    res.setHeader("referrer-policy", "no-referrer");
     res.setHeader("location", link.signedUrl);
     return res.end();
   }
   if (method === "GET" && path === "/api/papers") {
     const u = new URL(req.url, "https://vercel.local"),
-      q = String(u.searchParams.get("q") || ""),
-      subject = u.searchParams.get("subject");
-    let query = db
-      .from("papers")
-      .select("*")
-      .eq("available", true)
-      .order("created_at", { ascending: false });
-    if (subject) query = query.eq("subject", subject);
+      q = sanitizeCatalogQuery(u.searchParams.get("q")),
+      exact = (name) =>
+        String(u.searchParams.get(name) || "")
+          .trim()
+          .slice(0, 80),
+      sort = exact("sort"),
+      limit = Math.min(
+        100,
+        Math.max(1, Number(u.searchParams.get("limit")) || 100),
+      );
+    let query = db.from("papers").select("*").eq("available", true);
+    for (const field of ["subject", "type", "level", "year", "semester"]) {
+      const value = exact(field);
+      if (value) query = query.eq(field, value);
+    }
     if (q)
       query = query.or(
-        `title.ilike.%${q}%,subject.ilike.%${q}%,description.ilike.%${q}%`,
+        ["title", "subject", "description", "type", "level", "year", "semester"]
+          .map((field) => `${field}.ilike.%${q}%`)
+          .join(","),
       );
-    const { data, error } = await query.limit(100);
+    query =
+      sort === "cheapest"
+        ? query.order("price", { ascending: true })
+        : sort === "popular"
+          ? query.order("download_count", { ascending: false })
+          : query.order("created_at", { ascending: false });
+    const { data, error } = await query.limit(limit);
     if (error) throw error;
     return json(res, 200, { papers: (data || []).map(mapPaper) });
   }
   if (method === "POST" && path === "/api/requests") {
     const u = await requireUser(req, res);
     if (!u) return;
-    const b = await bodyJson(req),
-      { data: paper } = b.paperId
-        ? await db.from("papers").select("*").eq("id", b.paperId).maybeSingle()
-        : { data: null },
-      s = await getSettings(),
+    const b = await bodyJson(req);
+    if (b.paperId && !isUuid(b.paperId))
+      return fail(res, 400, "Choose a valid paper.");
+    const { data: paper, error: paperError } = b.paperId
+      ? await db.from("papers").select("*").eq("id", b.paperId).maybeSingle()
+      : { data: null, error: null };
+    if (paperError) throw paperError;
+    if (b.paperId && (!paper || !paper.available))
+      return fail(res, 404, "That paper is not available.");
+    const s = await getSettings(),
       row = {
         user_id: u.id,
         student_name: u.name,
@@ -1606,11 +1696,34 @@ async function route(req, res) {
         title: String(paper?.title || b.title || "").slice(0, 150),
         subject: String(paper?.subject || b.subject || "General").slice(0, 80),
         level: String(b.level || "").slice(0, 50),
-        status: paper?.available ? "awaiting_payment" : "requested",
+        // A KSh 0 paper is free: unlock it without an M-Pesa prompt.
+        status: paper?.available
+          ? Number(paper.price) === 0
+            ? "paid"
+            : "awaiting_payment"
+          : "requested",
         amount: Number(paper?.price ?? s.paper_price),
       };
     if (!row.title)
       return fail(res, 400, "Choose a paper or provide a requested title.");
+    if (paper) {
+      const { data: existing, error: existingError } = await db
+        .from("paper_requests")
+        .select("*")
+        .eq("user_id", u.id)
+        .eq("paper_id", paper.id)
+        .is("archived_at", null)
+        .neq("status", "rejected")
+        .order("created_at", { ascending: false })
+        .limit(1)
+        .maybeSingle();
+      if (existingError) throw existingError;
+      if (existing)
+        return json(res, 200, {
+          request: mapRequest(existing),
+          existing: true,
+        });
+    }
     const { data, error } = await db
       .from("paper_requests")
       .insert(row)
@@ -1713,6 +1826,31 @@ async function route(req, res) {
       amount =
         serviceType === "paper" ? Number(r.amount) : Number(r.service_fee);
     if (paid) return fail(res, 409, "This request is already paid.");
+    if (serviceType === "paper" && r.paper_id) {
+      const { data: owned, error: ownedError } = await db
+        .from("paper_requests")
+        .select("id")
+        .eq("user_id", u.id)
+        .eq("paper_id", r.paper_id)
+        .eq("status", "paid")
+        .limit(1);
+      if (ownedError) throw ownedError;
+      if (owned?.length)
+        return fail(
+          res,
+          409,
+          "You already own this paper. Download it from My Papers instead of paying again.",
+        );
+    }
+    const chargeAmount = wholeKesAmount(amount);
+    if (chargeAmount === null)
+      return fail(
+        res,
+        409,
+        amount === 0
+          ? "This item is priced at KSh 0, so no M-Pesa payment is needed. Ask the administrator to confirm the price if this is wrong."
+          : "This item does not have a valid whole-shilling price. Ask the administrator to correct the price before paying.",
+      );
     if (serviceType !== "paper" && r.status === "rejected")
       return fail(res, 409, "Rejected service requests cannot be paid.");
     if (serviceType !== "paper") {
@@ -1759,24 +1897,21 @@ async function route(req, res) {
         409,
         "A payment prompt is already pending for this request.",
       );
-    const s = await getSettings(),
-      msisdn = String(
-        b.phone ||
-          u.phone ||
-          s.support_phone ||
-          env.DEFAULT_PAYMENT_PHONE ||
-          "",
-      )
-        .replace(/\D/g, "")
-        .replace(/^0/, "254");
-    if (!/^254\d{9}$/.test(msisdn))
-      return fail(res, 400, "Enter a valid Kenyan phone number.");
+    // The prompt goes only to the payer's own number (entered now or saved
+    // on their profile) — never to the support/administrator phone.
+    const msisdn = normalizeStkPhone(b.phone || u.phone);
+    if (!msisdn)
+      return fail(
+        res,
+        400,
+        "Enter your own valid Kenyan M-Pesa mobile number (07… or 01…).",
+      );
     const { data: pay, error } = await db
       .from("payments")
       .insert({
         [referenceField]: r.id,
         user_id: u.id,
-        amount: Math.round(amount),
+        amount: chargeAmount,
         phone: msisdn,
         status: "initiated",
         reconciliation_status: "awaiting_callback",
@@ -1793,7 +1928,7 @@ async function route(req, res) {
       return fail(res, 409, "Restore this request before starting a payment.");
     if (error) throw error;
     try {
-      const stk = await startSTK(msisdn, amount, r.id),
+      const stk = await startSTK(msisdn, chargeAmount, r.id),
         { error: e } = await db
           .from("payments")
           .update({
@@ -1818,7 +1953,11 @@ async function route(req, res) {
   if (method === "POST" && path === "/api/mpesa/callback") {
     const b = await bodyJson(req),
       cb = b?.Body?.stkCallback;
-    if (!cb?.CheckoutRequestID)
+    if (
+      !cb?.CheckoutRequestID ||
+      typeof cb.CheckoutRequestID !== "string" ||
+      cb.CheckoutRequestID.length > 100
+    )
       return json(res, 200, { ResultCode: 0, ResultDesc: "Accepted" });
     const { data: pay, error: paymentLookupError } = await db
       .from("payments")
@@ -1835,7 +1974,7 @@ async function route(req, res) {
           result_description: cb.ResultDesc || "Unmatched callback",
           payload: b,
         },
-        { onConflict: "checkout_request_id" },
+        { onConflict: "checkout_request_id", ignoreDuplicates: true },
       );
       if (orphanError) throw orphanError;
       await notifyAdmins(
@@ -1850,6 +1989,12 @@ async function route(req, res) {
     const callbackReceipt = String(items.MpesaReceiptNumber || "")
       .trim()
       .toUpperCase();
+    const merchantMismatch = Boolean(
+        pay.merchant_request_id &&
+          cb.MerchantRequestID &&
+          String(cb.MerchantRequestID) !== String(pay.merchant_request_id),
+      ),
+      archivedPayment = Boolean(pay.archived_at);
     let valid = isValidMpesaConfirmation({
       resultCode: cb.ResultCode,
       amount: items.Amount,
@@ -1858,6 +2003,7 @@ async function route(req, res) {
       expectedPhone: pay.phone,
       receipt: callbackReceipt,
     });
+    if (merchantMismatch || archivedPayment) valid = false;
     let duplicateReceipt = false;
     if (callbackReceipt) {
       const { data: duplicate, error } = await db
@@ -1890,6 +2036,14 @@ async function route(req, res) {
             .toUpperCase()
       )
         await markPaid(pay, callbackReceipt, items.Amount);
+      else if (Number(cb.ResultCode) === 0 && callbackReceipt)
+        await writeAudit({
+          actor_id: null,
+          action: "payment.callback.replay_mismatch",
+          entity_type: "payment",
+          entity_id: pay.id,
+          metadata: { checkoutRequestId: cb.CheckoutRequestID },
+        });
       return json(res, 200, { ResultCode: 0, ResultDesc: "Accepted" });
     }
     const callbackSuccess = Number(cb.ResultCode) === 0,
@@ -1987,7 +2141,11 @@ async function route(req, res) {
           checkoutRequestId: cb.CheckoutRequestID,
           reason: duplicateReceipt
             ? "duplicate_receipt"
-            : "callback_proof_did_not_match_expected_amount_and_phone",
+            : merchantMismatch
+              ? "merchant_request_mismatch"
+              : archivedPayment
+                ? "archived_payment"
+                : "callback_proof_did_not_match_expected_amount_and_phone",
         },
       });
       await notifyAdmins(
@@ -2020,6 +2178,8 @@ async function route(req, res) {
   if (method === "GET" && receiptMatch) {
     const u = await requireUser(req, res);
     if (!u) return;
+    if (!isUuid(receiptMatch[1]))
+      return fail(res, 404, "Payment receipt not found.");
     const { data: payment, error: paymentError } = await db
       .from("payments")
       .select("*")
@@ -2134,6 +2294,7 @@ async function route(req, res) {
     const u = await requireUser(req, res);
     if (!u) return;
     const id = path.split("/").pop();
+    if (!isUuid(id)) return fail(res, 404, "Request not found.");
     const serviceType = new URL(
       req.url,
       "https://vercel.local",
@@ -2565,8 +2726,16 @@ async function route(req, res) {
     if (b.subject) p.subject = String(b.subject).slice(0, 80);
     if (b.description !== undefined)
       p.description = String(b.description).slice(0, 500);
-    if (b.price !== undefined && b.price !== "" && Number(b.price) >= 0)
-      p.price = Number(b.price);
+    if (b.price !== undefined && b.price !== "") {
+      const price = wholeKesAmount(b.price, { allowZero: true });
+      if (price === null)
+        return fail(
+          res,
+          400,
+          "Paper price must be a whole-shilling amount (KSh 0 means free).",
+        );
+      p.price = price;
+    }
     if (typeof b.available === "boolean") p.available = b.available;
     if (!Object.keys(p).length) return fail(res, 400, "Nothing to update.");
     const { data, error } = await db
@@ -2761,7 +2930,7 @@ async function route(req, res) {
       return fail(res, 409, "Restore this request before recording payment.");
     if (r.status === "paid") return fail(res, 409, "Already paid.");
     const amount = Number(b.amount ?? r.amount);
-    if (!Number.isFinite(amount) || amount <= 0 || amount !== Number(r.amount))
+    if (wholeKesAmount(amount) === null || amount !== Number(r.amount))
       return fail(
         res,
         409,
@@ -2851,12 +3020,28 @@ async function route(req, res) {
         "Supported formats: PDF, DOC, DOCX, XLS, XLSX, PPT, PPTX, CSV, TXT, RTF, ODT, ODS and ODP.",
       );
     if (!buffer.length) return fail(res, 400, "Choose a paper file first.");
+    if (!documentHeaderMatches(ext, buffer))
+      return fail(
+        res,
+        400,
+        "The file contents do not match its document format. Upload the original document file.",
+      );
+    const uploadPrice = wholeKesAmount(
+      fields.price === undefined || fields.price === ""
+        ? (await getSettings()).paper_price
+        : fields.price,
+      { allowZero: true },
+    );
+    if (uploadPrice === null)
+      return fail(
+        res,
+        400,
+        "Paper price must be a whole-shilling amount (KSh 0 means free).",
+      );
     if (buffer.length > 4 * 1024 * 1024)
       return fail(res, 400, "Use the signed upload flow for files over 4 MB.");
     const checksum = crypto.createHash("sha256").update(buffer).digest("hex"),
-      mime = ALLOWED_MIME_TYPES.includes(info?.mimeType)
-        ? info.mimeType
-        : "application/octet-stream";
+      mime = mimeForExtension(ext) || "application/octet-stream";
     const { data: duplicate } = await db
       .from("papers")
       .select("id")
@@ -2873,28 +3058,27 @@ async function route(req, res) {
         .from(BUCKET)
         .upload(storagePath, buffer, { contentType: mime, upsert: false });
     if (up.error) throw up.error;
-    const s = await getSettings(),
-      { data: paper, error } = await db
-        .from("papers")
-        .insert({
-          title: String(fields.title || info.filename).slice(0, 150),
-          subject: String(fields.subject || "General").slice(0, 80),
-          type: fields.type || "Revision Paper",
-          description: String(fields.description || "").slice(0, 1000),
-          price: Math.max(0, Number(fields.price || s.paper_price)),
-          available: true,
-          storage_path: storagePath,
-          original_name: String(info.filename),
-          checksum,
-          file_size: buffer.length,
-          mime_type: mime,
-          level: String(fields.level || "").slice(0, 50),
-          year: String(fields.year || "").slice(0, 12),
-          semester: String(fields.semester || "").slice(0, 30),
-          uploaded_by: u.id,
-        })
-        .select("*")
-        .single();
+    const { data: paper, error } = await db
+      .from("papers")
+      .insert({
+        title: String(fields.title || info.filename).slice(0, 150),
+        subject: String(fields.subject || "General").slice(0, 80),
+        type: String(fields.type || "Revision Paper").slice(0, 60),
+        description: String(fields.description || "").slice(0, 1000),
+        price: uploadPrice,
+        available: true,
+        storage_path: storagePath,
+        original_name: String(info.filename),
+        checksum,
+        file_size: buffer.length,
+        mime_type: mime,
+        level: String(fields.level || "").slice(0, 50),
+        year: String(fields.year || "").slice(0, 12),
+        semester: String(fields.semester || "").slice(0, 30),
+        uploaded_by: u.id,
+      })
+      .select("*")
+      .single();
     if (error) {
       await supabase.storage.from(BUCKET).remove([storagePath]);
       throw error;
@@ -2956,7 +3140,7 @@ async function route(req, res) {
       uploadUrl: data.signedUrl || data.signedURL,
       token: data.token,
       expiresIn: 7200,
-      contentType: String(b.mime || "application/octet-stream"),
+      contentType: mimeForExtension(ext) || "application/octet-stream",
     });
   }
   if (method === "POST" && path === "/api/admin/papers") {
@@ -2991,28 +3175,67 @@ async function route(req, res) {
         400,
         "Storage did not confirm the uploaded file. Retry the upload.",
       );
-    const s = await getSettings(),
-      { data: paper, error } = await db
-        .from("papers")
-        .insert({
-          title: String(b.title).slice(0, 150),
-          subject: String(b.subject).slice(0, 80),
-          type: b.type || "Revision Paper",
-          description: String(b.description || "").slice(0, 1000),
-          price: Math.max(0, Number(b.price || s.paper_price)),
-          available: b.available !== false,
-          storage_path: b.storagePath,
-          original_name: originalName,
-          checksum,
-          file_size: Number(b.fileSize || 0) || null,
-          mime_type: String(b.mimeType || "application/octet-stream"),
-          level: String(b.level || "").slice(0, 50),
-          year: String(b.year || "").slice(0, 12),
-          semester: String(b.semester || "").slice(0, 30),
-          uploaded_by: u.id,
-        })
-        .select("*")
-        .single();
+    const declaredSize = Number(b.fileSize || 0),
+      price = wholeKesAmount(
+        b.price === undefined || b.price === "" || b.price === null
+          ? (await getSettings()).paper_price
+          : b.price,
+        { allowZero: true },
+      );
+    if (price === null)
+      return fail(
+        res,
+        400,
+        "Paper price must be a whole-shilling amount (KSh 0 means free).",
+      );
+    if (
+      !Number.isInteger(declaredSize) ||
+      declaredSize < 1 ||
+      declaredSize > 25 * 1024 * 1024
+    )
+      return fail(res, 400, "Paper must be between 1 byte and 25 MB.");
+    const { data: stored, error: storedError } = await supabase.storage
+      .from(BUCKET)
+      .download(b.storagePath);
+    if (storedError) throw storedError;
+    const storedBytes = Buffer.from(await stored.arrayBuffer()),
+      storedChecksum = crypto
+        .createHash("sha256")
+        .update(storedBytes)
+        .digest("hex");
+    if (
+      storedBytes.length !== declaredSize ||
+      storedChecksum !== checksum ||
+      !documentHeaderMatches(ext, storedBytes)
+    ) {
+      await supabase.storage.from(BUCKET).remove([b.storagePath]);
+      return fail(
+        res,
+        400,
+        "The uploaded file did not match its declared size, checksum or document format. Upload the original document again.",
+      );
+    }
+    const { data: paper, error } = await db
+      .from("papers")
+      .insert({
+        title: String(b.title).slice(0, 150),
+        subject: String(b.subject).slice(0, 80),
+        type: String(b.type || "Revision Paper").slice(0, 60),
+        description: String(b.description || "").slice(0, 1000),
+        price,
+        available: b.available !== false,
+        storage_path: b.storagePath,
+        original_name: originalName.slice(0, 200),
+        checksum,
+        file_size: declaredSize,
+        mime_type: mimeForExtension(ext) || "application/octet-stream",
+        level: String(b.level || "").slice(0, 50),
+        year: String(b.year || "").slice(0, 12),
+        semester: String(b.semester || "").slice(0, 30),
+        uploaded_by: u.id,
+      })
+      .select("*")
+      .single();
     if (error) {
       const { data: references } = await db
         .from("papers")
@@ -3049,6 +3272,7 @@ async function route(req, res) {
     const u = await requireUser(req, res),
       id = path.split("/").pop();
     if (!u) return;
+    if (!isUuid(id)) return fail(res, 404, "Paper not found.");
     const { data: paper } = await db
       .from("papers")
       .select("*")
@@ -3070,39 +3294,52 @@ async function route(req, res) {
           "Complete payment for this paper before downloading.",
         );
     }
-    await db.from("download_events").insert({ user_id: u.id, paper_id: id });
-    await db
-      .from("papers")
-      .update({ download_count: Number(paper.download_count || 0) + 1 })
-      .eq("id", id);
     const { data: link, error } = await supabase.storage
       .from(BUCKET)
       .createSignedUrl(paper.storage_path, 120, {
         download: paper.original_name,
       });
     if (error) throw error;
+    await db.from("download_events").insert({ user_id: u.id, paper_id: id });
+    await db
+      .from("papers")
+      .update({ download_count: Number(paper.download_count || 0) + 1 })
+      .eq("id", id);
     res.statusCode = 302;
+    res.setHeader("cache-control", "private, no-store");
+    res.setHeader("referrer-policy", "no-referrer");
     res.setHeader("location", link.signedUrl);
     return res.end();
   }
   if (method === "POST" && path === "/api/favorites") {
     const u = await requireUser(req, res);
     if (!u) return;
-    const b = await bodyJson(req),
-      { data, error } = await db
-        .from("favorites")
-        .upsert(
-          { user_id: u.id, paper_id: b.paperId },
-          { onConflict: "user_id,paper_id" },
-        )
-        .select()
-        .single();
+    const b = await bodyJson(req);
+    if (!isUuid(b.paperId)) return fail(res, 400, "Choose a valid paper.");
+    const { data: favPaper, error: favPaperError } = await db
+      .from("papers")
+      .select("id")
+      .eq("id", b.paperId)
+      .eq("available", true)
+      .maybeSingle();
+    if (favPaperError) throw favPaperError;
+    if (!favPaper) return fail(res, 404, "Paper not found.");
+    const { data, error } = await db
+      .from("favorites")
+      .upsert(
+        { user_id: u.id, paper_id: b.paperId },
+        { onConflict: "user_id,paper_id" },
+      )
+      .select()
+      .single();
     if (error) throw error;
     return json(res, 201, { favorite: data });
   }
   if (method === "DELETE" && path.startsWith("/api/favorites/")) {
     const u = await requireUser(req, res);
     if (!u) return;
+    if (!isUuid(path.split("/").pop()))
+      return fail(res, 400, "Choose a valid paper.");
     await db
       .from("favorites")
       .delete()
@@ -3267,7 +3504,8 @@ async function route(req, res) {
       name = String(b.name || u.name)
         .trim()
         .slice(0, 100),
-      phone = String(b.phone || "").replace(/\s/g, ""),
+      phoneInput = String(b.phone || "").trim(),
+      phone = phoneInput ? normalizeStkPhone(phoneInput) : "",
       usernameInput = String(b.username || "").trim(),
       username = usernameInput ? normalizeUsername(usernameInput) : "";
     if (usernameInput && !isValidUsername(username))
@@ -3276,9 +3514,10 @@ async function route(req, res) {
         400,
         "Choose a username (3–32 letters, numbers, dots, dashes or underscores).",
       );
-    if (phone && !/^\+?254\d{9}$/.test(phone) && !/^07\d{8}$/.test(phone))
-      return fail(res, 400, "Enter a valid Kenyan phone number.");
-    const updates = { name, phone };
+    if (!name) return fail(res, 400, "Enter your full name.");
+    if (phoneInput && !phone)
+      return fail(res, 400, "Enter a valid Kenyan mobile number (07… or 01…).");
+    const updates = { name, phone: phone ? `+${phone}` : "" };
     if (username) updates.username = username;
     const { data, error } = await db
       .from("profiles")
@@ -3529,28 +3768,48 @@ async function route(req, res) {
       !allowedStatuses.includes(b.status)
     )
       return fail(res, 400, "Provide request IDs and a status.");
+    const ids = [...new Set(b.ids.filter((id) => isUuid(id)))];
+    if (!ids.length) return fail(res, 400, "Provide valid request IDs.");
     const { data, error } = await db
       .from("paper_requests")
       .update({ status: b.status })
-      .in("id", b.ids)
+      .in("id", ids)
+      .neq("status", "paid")
       .select("id");
     if (error) throw error;
-    return json(res, 200, { updated: data?.length || 0 });
+    return json(res, 200, {
+      updated: data?.length || 0,
+      skippedPaidOrMissing: ids.length - (data?.length || 0),
+    });
   }
   if (method === "POST" && path === "/api/admin/notices") {
     const u = await requireUser(req, res, "admin");
     if (!u) return;
     const b = await bodyJson(req),
-      { data, error } = await db
-        .from("notices")
-        .insert({
-          title: String(b.title || "").slice(0, 150),
-          body: String(b.body || "").slice(0, 1000),
-          priority: b.priority || "normal",
-          expires_at: b.expiresAt || null,
-        })
-        .select("*")
-        .single();
+      title = String(b.title || "")
+        .trim()
+        .slice(0, 150),
+      body = String(b.body || "")
+        .trim()
+        .slice(0, 1000),
+      priority = ["normal", "high", "urgent"].includes(b.priority)
+        ? b.priority
+        : "normal",
+      expiresAt = b.expiresAt ? new Date(b.expiresAt) : null;
+    if (!title || !body)
+      return fail(res, 400, "Enter a notice title and message.");
+    if (expiresAt && !Number.isFinite(expiresAt.getTime()))
+      return fail(res, 400, "Enter a valid notice expiry date.");
+    const { data, error } = await db
+      .from("notices")
+      .insert({
+        title,
+        body,
+        priority,
+        expires_at: expiresAt ? expiresAt.toISOString() : null,
+      })
+      .select("*")
+      .single();
     if (error) throw error;
     return json(res, 201, { notice: mapNotice(data) });
   }
@@ -3623,10 +3882,24 @@ async function route(req, res) {
       .from("paper_requests")
       .update({ status: b.status })
       .eq("id", b.id)
+      .neq("status", "paid")
       .select("*")
       .maybeSingle();
     if (error) throw error;
-    if (!data) return fail(res, 404, "Request not found.");
+    if (!data) {
+      const { data: existing } = await db
+        .from("paper_requests")
+        .select("id,status")
+        .eq("id", b.id)
+        .maybeSingle();
+      return fail(
+        res,
+        existing ? 409 : 404,
+        existing
+          ? "A paid request keeps its paid status so the learner's download stays unlocked."
+          : "Request not found.",
+      );
+    }
     await writeAudit({
       actor_id: u.id,
       action: "request.status",
@@ -3642,6 +3915,10 @@ export default async function handler(req, res) {
   res.setHeader("x-content-type-options", "nosniff");
   res.setHeader("x-frame-options", "DENY");
   res.setHeader("referrer-policy", "same-origin");
+  res.setHeader(
+    "content-security-policy",
+    "default-src 'self'; img-src 'self' data: https:; style-src 'self' 'unsafe-inline'; script-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'",
+  );
   try {
     if (req.method === "OPTIONS") {
       res.statusCode = 204;
@@ -3679,20 +3956,22 @@ export default async function handler(req, res) {
     if (
       !env.SUPABASE_URL ||
       !env.SUPABASE_SERVICE_ROLE_KEY ||
-      !env.SESSION_SECRET
+      (env.SESSION_SECRET || "").length < 32
     )
       return fail(
         res,
         500,
-        "Server setup incomplete: configure Supabase and SESSION_SECRET in Vercel.",
+        "Server setup incomplete: configure Supabase and a SESSION_SECRET of at least 32 characters in Vercel.",
       );
     if (req.method === "GET" && path === "/api/health")
       return await route(req, res);
     await bootstrapAdmin();
     return await route(req, res);
   } catch (e) {
-    console.error("Comreds API error:", e);
     if (res.headersSent || res.writableEnded) return;
+    if (e?.status === 400 || e?.status === 413)
+      return fail(res, e.status, e.message);
+    console.error("Comreds API error:", e);
     return fail(res, 500, "Server error. Check the Vercel function logs.");
   }
 }
