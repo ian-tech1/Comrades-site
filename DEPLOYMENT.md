@@ -97,7 +97,7 @@ In **Project → Settings → Environment Variables**, add these for Production 
 | `ADMIN_EMAIL`               | Yes for bootstrap | Initial administrator sign-in email.                                                                                                                              |
 | `ADMIN_PASSWORD`            | Yes for bootstrap | Strong unique initial password; change it later in the portal's **Security** page. Changing this environment variable does not rotate an existing profile.        |
 | `DEFAULT_PAPER_PRICE`       | Optional          | Defaults to `50` (KES).                                                                                                                                           |
-| `DEFAULT_PAYMENT_PHONE`     | Optional          | Defaults to `+254723278526`; learners can provide a different phone.                                                                                              |
+| `DEFAULT_PAYMENT_PHONE`     | Optional          | Support/WhatsApp contact shown to learners only. It is never used as the STK payer: prompts go only to the learner's own entered or saved mobile number.          |
 | `DARAJA_ENV`                | Optional          | Use `sandbox` during testing.                                                                                                                                     |
 | `DARAJA_CONSUMER_KEY`       | For STK           | Daraja app consumer key.                                                                                                                                          |
 | `DARAJA_CONSUMER_SECRET`    | For STK           | Daraja app consumer secret.                                                                                                                                       |
@@ -115,7 +115,20 @@ The complete placeholder template is `.env.example`. Do not configure `DATABASE_
 2. Open `https://YOUR-VERCEL-DOMAIN/api/health`. Expect HTTP 200 and `ok: true`, `database: "Supabase"`, and `storage: true`. A 503 response includes missing schema objects; identify the missing migration and apply only the reviewed versioned migration to the same project identified by `SUPABASE_URL`—do not rerun the full schema on an existing portal.
 3. Sign in to the initial admin account, then use **Security** to change its password (new passwords must be at least 12 characters).
 4. Register a learner and smoke-test: sign-in, browse/request, small and large document upload, private download authorization, manual admin payment confirmation, and CSV export.
-5. With Daraja in sandbox, test an STK prompt using a phone you control, callback confirmation, receipt display, and protected download. Do not switch to live credentials until these steps pass.
+5. Run the Daraja sandbox end-to-end test below. Do not switch to live credentials until every step passes.
+
+### Daraja sandbox end-to-end test (operator steps)
+
+Set these in Vercel **Preview** (or a separate sandbox deployment) — values come from your Daraja sandbox app; never paste them into chat, source, or logs: `DARAJA_ENV=sandbox`, `DARAJA_CONSUMER_KEY`, `DARAJA_CONSUMER_SECRET`, `DARAJA_SHORTCODE` (sandbox shortcode, e.g. `174379`), `DARAJA_PASSKEY` (sandbox passkey), `DARAJA_TRANSACTION_TYPE=CustomerPayBillOnline`, `DARAJA_CALLBACK_URL=https://<preview-domain>/api/mpesa/callback`, and `DARAJA_CALLBACK_TOKEN` (independent random value, at least 32 characters). Also confirm `SESSION_SECRET` is at least 32 characters. Redeploy after saving.
+
+1. Open `https://<preview-domain>/api/health`; expect `ok: true` and `daraja: { environment: "sandbox", configured: true }`.
+2. Sign in as admin and upload a small test PDF priced at a whole-shilling amount (e.g. KSh 1–50). Confirm it appears in the catalog.
+3. Register/sign in as a separate learner. Before paying, try opening `/api/download/<paper-id>` — expect HTTP 403 (download locked).
+4. Buy the paper and enter a Kenyan mobile number you control (07…/01…). Approve the STK prompt with the sandbox PIN flow Safaricom provides for the test number. Never use a real-money prompt for this test: confirm the prompt is the sandbox one before approving.
+5. Wait for the portal to show payment confirmed (it polls payment status). In **Transaction History**, confirm the receipt code, exact amount, and payer phone; download the PDF receipt.
+6. Download the paper from **My Papers**; confirm the file opens. Sign in as a different learner and confirm the same download URL returns 403 for them.
+7. Negative checks: start another purchase and cancel/ignore the STK prompt — the request must stay unpaid and the download locked; retrying must send a fresh prompt. Confirm paying twice for the same paper is blocked ("already own this paper").
+8. Only after all of the above pass, set the production Daraja values in Vercel **Production** (`DARAJA_ENV=production`, production shortcode/passkey/transaction type, `DARAJA_CALLBACK_URL=https://denis-comrades-site.vercel.app/api/mpesa/callback`, a fresh `DARAJA_CALLBACK_TOKEN`), redeploy, and repeat `/api/health` plus one small real purchase you control.
 
 ## Academic results workflow
 

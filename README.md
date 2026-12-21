@@ -24,11 +24,11 @@ For local checks, run `npm ci` followed by `npm run build`. `npm run dev` uses t
 
 ## Security and payment behavior
 
-The Supabase bucket is private. Signed uploads go directly from the browser to Supabase, so the Vercel function request-size limit does not restrict files on the primary upload path. The UI accepts supported office/document formats up to 25 MB; its small-file server fallback is limited to 4 MB. Upload metadata uses a SHA-256 checksum, and duplicates are rejected.
+The Supabase bucket is private. Signed uploads go directly from the browser to Supabase, so the Vercel function request-size limit does not restrict files on the primary upload path. The UI accepts supported office/document formats up to 25 MB; its small-file server fallback is limited to 4 MB. Upload metadata uses a SHA-256 checksum, and duplicates are rejected. The server verifies the stored bytes against the declared size and checksum and checks the document header matches the claimed format before publishing.
 
 Sessions use HttpOnly, Secure, SameSite=Lax cookies. Mutating API requests validate same-origin requests and expected content types. Failed logins are throttled using hashed IP/email attempt records in `login_events`. The API does not allow ordinary status updates to mark a request as paid; downloads unlock only after payment confirmation or a recorded administrator manual-payment confirmation.
 
-Daraja callback requests include a high-entropy `DARAJA_CALLBACK_TOKEN` in the callback URL. The API checks that token and verifies the stored amount, payer phone, receipt uniqueness, and payment state before unlocking a request. A positive Daraja status-query response alone does not unlock a download; the authenticated callback must provide matching payment details. Keep Daraja in sandbox until the end-to-end callback and download test passes.
+Daraja callback requests include a high-entropy `DARAJA_CALLBACK_TOKEN` in the callback URL. The API checks that token and verifies the stored amount, payer phone, receipt uniqueness, merchant request id, and payment state before unlocking a request; replayed or mismatched callbacks are audited and never unlock a second time. STK prompts are sent only to the learner's own entered or saved Kenyan mobile number — never to the support phone — and amounts must be whole Kenyan shillings (a KSh 0 paper is free and unlocks without a prompt). Paid requests cannot be moved back to an unpaid status, and a learner who already owns a paper cannot be charged for it again. A positive Daraja status-query response alone does not unlock a download; the authenticated callback must provide matching payment details. Keep Daraja in sandbox until the end-to-end callback and download test passes.
 
 ## Operational notes
 
