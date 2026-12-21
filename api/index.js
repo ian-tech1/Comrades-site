@@ -1,7 +1,6 @@
 import crypto from "node:crypto";
 import Busboy from "busboy";
-import { createClient } from "@supabase/supabase-js";
-import { db, supabaseUrl } from "./db.js";
+import { db, supabaseConfigError, supabaseUrl } from "./db.js";
 import { resolveRequestPath } from "./request-path.js";
 import { isSameOriginRequest, safeEquals } from "./security.js";
 import { isValidMpesaConfirmation } from "./payment-proof.js";
@@ -65,10 +64,10 @@ if (
   const h = process.env.VERCEL_PROJECT_PRODUCTION_URL || process.env.VERCEL_URL;
   if (h) env.DARAJA_CALLBACK_URL = "https://" + h + "/api/mpesa/callback";
 }
-const supabase = createClient(
-  env.SUPABASE_URL || "https://placeholder.supabase.co",
-  env.SUPABASE_SERVICE_ROLE_KEY || "placeholder",
-);
+// One shared, time-bounded client for PostgREST and Storage (see db.js).
+// A second client here previously bypassed every timeout/retry
+// setting and let Storage calls hang until the function timeout.
+const supabase = db;
 const BUCKET = env.SUPABASE_STORAGE_BUCKET || "papers",
   AVATAR_BUCKET = "avatars",
   now = () => new Date().toISOString();
@@ -249,14 +248,15 @@ function clientIpHash(req) {
 async function bootstrapAdmin() {
   if (!env.ADMIN_EMAIL || !env.ADMIN_PASSWORD || env.ADMIN_PASSWORD.length < 12)
     return;
-  const { data } = await db
+  const { data, error } = await db
     .from("profiles")
     .select("id")
     .eq("role", "admin")
     .limit(1);
+  if (error) throw error;
   if (data?.length) return;
   const salt = crypto.randomBytes(16).toString("hex");
-  await db.from("profiles").insert({
+  const { error: insertError } = await db.from("profiles").insert({
     name: env.ADMIN_NAME || "Portal Administrator",
     email: env.ADMIN_EMAIL.toLowerCase(),
     phone: "",
@@ -266,6 +266,87 @@ async function bootstrapAdmin() {
       .scryptSync(env.ADMIN_PASSWORD, salt, 64)
       .toString("hex"),
   });
+  // 23505: another instance created the admin first; that is success.
+  if (insertError && insertError.code !== "23505") throw insertError;
+}
+// Bootstrap used to run an uncached query before every request, so one
+// hanging Supabase call hung every route. Run it once per instance;
+// concurrent requests share the in-flight promise. A failure is not
+// cached permanently and does not block the route (the route's own
+// queries report the real database error): retry after a cooldown.
+const BOOTSTRAP_RETRY_MS = Math.min(
+  300000,
+  Math.max(0, Number(env.SUPABASE_BOOTSTRAP_RETRY_MS) || 30000),
+);
+let bootstrapDone = false,
+  bootstrapPromise = null,
+  bootstrapRetryAt = 0;
+function ensureBootstrapAdmin() {
+  if (bootstrapDone || Date.now() < bootstrapRetryAt) return Promise.resolve();
+  if (!bootstrapPromise)
+    bootstrapPromise = bootstrapAdmin()
+      .then(() => {
+        bootstrapDone = true;
+      })
+      .catch((e) => {
+        bootstrapRetryAt = Date.now() + BOOTSTRAP_RETRY_MS;
+        console.error(
+          "bootstrapAdmin failed; will retry after cooldown:",
+          classifySupabaseError(e),
+        );
+      })
+      .finally(() => {
+        bootstrapPromise = null;
+      });
+  return bootstrapPromise;
+}
+// Sanitised classification of a Supabase/PostgREST/Storage error for
+// health responses and logs. Never echoes messages or URLs, which can
+// contain the project host; only a stable code leaves the server.
+function classifySupabaseError(error) {
+  if (!error) return undefined;
+  const status = Number(error.status ?? error.statusCode);
+  const text = `${error.name || ""} ${error.message || ""} ${
+    error.cause?.code || ""
+  }`;
+  if (/abort|timed? ?out/i.test(text)) return "supabase_timeout";
+  if (/fetch failed|ECONNREFUSED|ENOTFOUND|EAI_AGAIN|network/i.test(text))
+    return "supabase_unreachable";
+  if (Number.isInteger(status) && status >= 400 && status < 600)
+    return `supabase_http_${status}`;
+  if (typeof error.code === "string" && /^[A-Za-z0-9_]{2,20}$/.test(error.code))
+    return `supabase_${error.code.toLowerCase()}`;
+  return "supabase_error";
+}
+// Race a stage against the health deadline so /api/health always
+// answers with JSON well inside the function timeout, even if an
+// underlying request ignores its abort signal.
+const HEALTH_DEADLINE_MS = Math.min(
+  20000,
+  Math.max(100, Number(env.HEALTH_DEADLINE_MS) || 9000),
+);
+async function healthStage(stage, run) {
+  const started = Date.now();
+  let timer;
+  try {
+    const value = await Promise.race([
+      run(),
+      new Promise((_, reject) => {
+        timer = setTimeout(
+          () =>
+            reject(Object.assign(Error("deadline"), { name: "TimeoutError" })),
+          HEALTH_DEADLINE_MS,
+        );
+      }),
+    ]);
+    return { value, ms: Date.now() - started };
+  } catch (error) {
+    const code = classifySupabaseError(error);
+    console.error(`health stage ${stage} failed: ${code}`);
+    return { error, code, ms: Date.now() - started };
+  } finally {
+    clearTimeout(timer);
+  }
 }
 async function getSettings() {
   const { data, error } = await db
@@ -863,27 +944,63 @@ async function route(req, res) {
         "user_id",
       ],
     };
-    const names = Object.keys(REQUIRED),
-      rs = await Promise.all(
-        names.map((t) => db.from(t).select(REQUIRED[t].join(",")).limit(1)),
-      ),
-      problems = rs
-        .map((x, i) =>
-          x.error
-            ? {
-                table: names[i],
-                error: "Missing or inaccessible table/columns.",
-              }
-            : null,
-        )
-        .filter(Boolean),
+    const healthStarted = Date.now(),
+      names = Object.keys(REQUIRED),
+      // Database schema checks and Storage bucket checks run in
+      // parallel, each under the health deadline (previously buckets
+      // waited for all 14 table checks, with no deadline at all).
+      [databaseStage, storageStage] = await Promise.all([
+        healthStage("database", () =>
+          Promise.all(
+            names.map((t) => db.from(t).select(REQUIRED[t].join(",")).limit(1)),
+          ),
+        ),
+        healthStage("storage", () =>
+          Promise.all([
+            supabase.storage.getBucket(BUCKET),
+            supabase.storage.getBucket(AVATAR_BUCKET),
+          ]),
+        ),
+      ]),
+      rs = databaseStage.value || [],
+      problems = databaseStage.error
+        ? names.map((table) => ({
+            table,
+            error: "Missing or inaccessible table/columns.",
+          }))
+        : rs
+            .map((x, i) =>
+              x.error
+                ? {
+                    table: names[i],
+                    error: "Missing or inaccessible table/columns.",
+                  }
+                : null,
+            )
+            .filter(Boolean),
       [
-        { data: bucket, error: bErr },
-        { data: avatarBucket, error: avatarError },
-      ] = await Promise.all([
-        supabase.storage.getBucket(BUCKET),
-        supabase.storage.getBucket(AVATAR_BUCKET),
-      ]);
+        { data: bucket, error: bErr } = {},
+        { data: avatarBucket, error: avatarError } = {},
+      ] = storageStage.value || [],
+      firstDatabaseError = rs.find((x) => x.error),
+      databaseError = databaseStage.error
+        ? databaseStage.code
+        : classifySupabaseError(
+            firstDatabaseError
+              ? {
+                  ...firstDatabaseError.error,
+                  // PostgREST puts the HTTP status on the result.
+                  status: firstDatabaseError.status,
+                }
+              : null,
+          ),
+      storageStageError = storageStage.error
+        ? storageStage.code
+        : classifySupabaseError(bErr || avatarError);
+    if (databaseError && !databaseStage.error)
+      console.error(`health stage database failed: ${databaseError}`);
+    if (storageStageError && !storageStage.error)
+      console.error(`health stage storage failed: ${storageStageError}`);
     const papersStorageReady = bucket?.public === false,
       avatarStorageReady =
         avatarBucket?.public === false &&
@@ -892,23 +1009,38 @@ async function route(req, res) {
           (avatarBucket.allowed_mime_types || []).includes(mime),
         ),
       storageReady = papersStorageReady && avatarStorageReady,
-      notReady = problems.length || !storageReady;
+      notReady = problems.length || !storageReady,
+      // A timeout/unreachable/HTTP failure means Supabase itself is
+      // not answering (paused project, wrong URL, outage) — say so
+      // instead of implying the schema is missing.
+      supabaseDown =
+        databaseError && /timeout|unreachable|http_/.test(databaseError),
+      code = !notReady
+        ? undefined
+        : supabaseDown
+          ? databaseError
+          : problems.length
+            ? "schema_incomplete"
+            : "storage_not_ready";
     return json(res, notReady ? 503 : 200, {
       ok: !notReady,
+      code,
       database: "Supabase",
       storage: storageReady,
       papersStorageReady,
       avatarStorageReady,
-      storageError: bErr
-        ? "The papers bucket could not be verified."
-        : !papersStorageReady
-          ? "The papers bucket must exist and remain private."
-          : undefined,
-      avatarStorageError: avatarError
-        ? "The avatars bucket could not be verified."
-        : !avatarStorageReady
-          ? "The avatars bucket must be private with a 3 MB limit and JPEG/PNG/WebP MIME types."
-          : undefined,
+      storageError:
+        bErr || storageStage.error
+          ? "The papers bucket could not be verified."
+          : !papersStorageReady
+            ? "The papers bucket must exist and remain private."
+            : undefined,
+      avatarStorageError:
+        avatarError || storageStage.error
+          ? "The avatars bucket could not be verified."
+          : !avatarStorageReady
+            ? "The avatars bucket must be private with a 3 MB limit and JPEG/PNG/WebP MIME types."
+            : undefined,
       bucket: BUCKET,
       daraja: {
         environment: env.DARAJA_ENV || "sandbox",
@@ -920,9 +1052,24 @@ async function route(req, res) {
         ),
       },
       problems,
-      hint: problems.length
-        ? "Do not run the full schema on an existing portal. Identify the missing objects, then apply only the reviewed versioned migration for this database; reload the PostgREST schema cache after the migration."
-        : undefined,
+      stages: {
+        database: {
+          ok: !problems.length,
+          ms: databaseStage.ms,
+          error: databaseError,
+        },
+        storage: {
+          ok: storageReady,
+          ms: storageStage.ms,
+          error: storageStageError,
+        },
+      },
+      durationMs: Date.now() - healthStarted,
+      hint: supabaseDown
+        ? "Supabase did not answer in time. Check the Supabase dashboard: project not paused, SUPABASE_URL matches the project API URL, and the Data API is enabled."
+        : problems.length
+          ? "Do not run the full schema on an existing portal. Identify the missing objects, then apply only the reviewed versioned migration for this database; reload the PostgREST schema cache after the migration."
+          : undefined,
       version: "4.0.0",
     });
   }
@@ -3953,6 +4100,11 @@ export default async function handler(req, res) {
       )
         return fail(res, 401, "Unauthorized payment callback.");
     }
+    if (supabaseConfigError)
+      return json(res, 500, {
+        error: `Server setup incomplete: ${supabaseConfigError}`,
+        code: "supabase_url_invalid",
+      });
     if (
       !env.SUPABASE_URL ||
       !env.SUPABASE_SERVICE_ROLE_KEY ||
@@ -3965,7 +4117,8 @@ export default async function handler(req, res) {
       );
     if (req.method === "GET" && path === "/api/health")
       return await route(req, res);
-    await bootstrapAdmin();
+    // Payment callbacks must not wait on admin bootstrap.
+    if (path !== "/api/mpesa/callback") await ensureBootstrapAdmin();
     return await route(req, res);
   } catch (e) {
     if (res.headersSent || res.writableEnded) return;
